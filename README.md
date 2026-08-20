@@ -26,6 +26,27 @@ If you want multiple accounts live and running **concurrently**, look at
 which this project was originally adapted from and takes a different,
 routing-based approach.
 
+### Safety
+
+Switching touches the same identity files a companion native wrapper
+(`claude-wrapper-native.exe`) also reads and writes, so a switch fired from
+one chat while another chat is mid-request could otherwise race and corrupt
+either account's files. To make that safe:
+
+- **Locking.** A switch acquires a cross-process lock (shared with the
+  native wrapper, same file, same protocol) before touching anything, and
+  releases it when done. A stale lock (holder crashed) is stolen after 20s;
+  a live one just makes the next switch wait briefly and retry.
+- **Validation before trusting a write.** Before a file is copied into a
+  vault or into a chat's live directory, its contents are checked for the
+  shape of a real, complete credentials/`.claude.json` file. Partial or
+  garbled data is never propagated.
+- **Backup before overwrite.** Any vault file about to be overwritten is
+  snapshotted first, under `~/.claude-profiles/_backups/<name>-<timestamp>/`
+  (the 8 most recent per account are kept, older ones pruned automatically).
+- **Atomic writes.** Every write goes to a temp file and is renamed into
+  place, so a concurrent reader can never observe a half-written file.
+
 ## Requirements
 
 - VS Code 1.80 or later.

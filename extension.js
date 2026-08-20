@@ -1,12 +1,13 @@
 const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
-const os = require('os');
 const crypto = require('crypto');
+const os = require('os');
 
 const HOME = os.homedir();
 const ROOT = path.join(HOME, '.claude-profiles');
 const DEFAULT_VAULT = path.join(HOME, '.claude');
+const LOCK_PATH = path.join(ROOT, '_bin', '.identity.lock');
 
 // Must match ClaudeWrapperNative.Sha1Hex16 exactly: SHA1 of the UTF8 bytes of
 // the lowercased folder path, first 8 bytes, hex-encoded.
@@ -17,6 +18,113 @@ function folderKey(folderPath) {
 
 function liveDirFor(folderPath) {
   return path.join(ROOT, '_live', folderKey(folderPath));
+}
+
+// Cross-process lock shared with claude-wrapper-native.exe (same lock file
+// path, same protocol: atomic exclusive create, stale-timeout steal). Both
+// sides must hold this before touching any identity file, or concurrent
+// chats can race on the same files -- that race is what corrupted real
+// vault data before this existed.
+function sleepSync(ms) {
+  const sab = new SharedArrayBuffer(4);
+  Atomics.wait(new Int32Array(sab), 0, 0, ms);
+}
+
+function acquireLock(maxWaitMs = 8000, staleMs = 20000) {
+  const token = crypto.randomBytes(16).toString('hex');
+  const start = Date.now();
+  while (true) {
+    try {
+      const fd = fs.openSync(LOCK_PATH, 'wx');
+      fs.writeSync(fd, token);
+      fs.closeSync(fd);
+      return token;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      try {
+        const st = fs.statSync(LOCK_PATH);
+        if (Date.now() - st.mtimeMs > staleMs) {
+          fs.unlinkSync(LOCK_PATH);
+          continue;
+        }
+      } catch { /* lock vanished between checks; loop will retry create */ }
+      if (Date.now() - start > maxWaitMs) return null;
+      sleepSync(120);
+    }
+  }
+}
+
+function releaseLock(token) {
+  if (!token) return;
+  try {
+    if (fs.existsSync(LOCK_PATH) && fs.readFileSync(LOCK_PATH, 'utf8') === token) {
+      fs.unlinkSync(LOCK_PATH);
+    }
+  } catch { /* best-effort release */ }
+}
+
+function looksLikeValidCredentials(p) {
+  try {
+    if (!fs.existsSync(p)) return false;
+    const c = fs.readFileSync(p, 'utf8');
+    return c.length >= 80 && c.trimStart().startsWith('{') && c.includes('accessToken') && c.includes('refreshToken');
+  } catch { return false; }
+}
+
+function looksLikeValidClaudeJson(p) {
+  try {
+    if (!fs.existsSync(p)) return false;
+    const c = fs.readFileSync(p, 'utf8');
+    return c.length >= 200 && c.trimStart().startsWith('{') && c.includes('emailAddress');
+  } catch { return false; }
+}
+
+// Write-to-temp-then-rename so a concurrent reader can never observe a
+// half-written file.
+function atomicWriteFile(dest, content) {
+  const tmp = dest + '.tmp-' + crypto.randomBytes(8).toString('hex');
+  fs.writeFileSync(tmp, content);
+  try { if (fs.existsSync(dest)) fs.unlinkSync(dest); } catch { /* ignore */ }
+  fs.renameSync(tmp, dest);
+}
+
+function safeCopyFile(src, dest) {
+  atomicWriteFile(dest, fs.readFileSync(src));
+}
+
+function tsStamp() {
+  const d = new Date();
+  const p2 = n => String(n).padStart(2, '0');
+  const p3 = n => String(n).padStart(3, '0');
+  return `${d.getUTCFullYear()}${p2(d.getUTCMonth() + 1)}${p2(d.getUTCDate())}-${p2(d.getUTCHours())}${p2(d.getUTCMinutes())}${p2(d.getUTCSeconds())}${p3(d.getUTCMilliseconds())}`;
+}
+
+// Snapshot a vault's current identity file before ever overwriting it, so a
+// bad write is always recoverable. Shares the _backups/<label>-<ts>/ pool
+// (and prune-to-8 policy) with the wrapper's own backups.
+function backupVaultFile(vaultDir, fileName) {
+  try {
+    const src = path.join(vaultDir, fileName);
+    if (!fs.existsSync(src)) return;
+    let label = path.basename(vaultDir.replace(/[\\/]+$/, ''));
+    if (!label) label = 'default';
+    const backupDir = path.join(ROOT, '_backups', `${label}-${tsStamp()}`);
+    fs.mkdirSync(backupDir, { recursive: true });
+    fs.copyFileSync(src, path.join(backupDir, fileName));
+    pruneOldBackups(label, 8);
+  } catch { /* best-effort backup */ }
+}
+
+function pruneOldBackups(label, keep) {
+  try {
+    const backupsRoot_ = path.join(ROOT, '_backups');
+    if (!fs.existsSync(backupsRoot_)) return;
+    const dirs = fs.readdirSync(backupsRoot_).filter(d => d.startsWith(label + '-')).sort();
+    while (dirs.length > keep) {
+      const d = dirs.shift();
+      fs.rmSync(path.join(backupsRoot_, d), { recursive: true, force: true });
+    }
+  } catch { /* best-effort prune */ }
 }
 
 function readEmail(vaultDir) {
@@ -106,7 +214,8 @@ function switchThisChat() {
     return;
   }
   const liveDir = liveDirFor(folder);
-  if (!fs.existsSync(path.join(liveDir, '.represents-vault'))) {
+  const markerPath = path.join(liveDir, '.represents-vault');
+  if (!fs.existsSync(markerPath)) {
     vscode.window.showWarningMessage(
       'No active Claude chat found for this folder yet. Start a chat first, or add a saved account now.',
       'Add account'
@@ -115,7 +224,6 @@ function switchThisChat() {
   }
 
   const vaults = listVaults();
-  const markerPath = path.join(liveDir, '.represents-vault');
   const currentVault = path.normalize(fs.readFileSync(markerPath, 'utf8').trim()).toLowerCase();
 
   const items = vaults.map(v => ({
@@ -139,29 +247,48 @@ function switchThisChat() {
       addAccount();
       return;
     }
+    const token = acquireLock();
+    if (!token) {
+      vscode.window.showErrorMessage('Switch failed: identity lock busy (another chat is switching right now). Try again in a moment.');
+      return;
+    }
     try {
-      // Sync back whatever is currently in the live copy (possibly refreshed
-      // token) to the vault it currently represents, before overwriting.
+      // Sync back whatever this chat's live copy currently holds into the
+      // vault it currently represents -- but only if it actually looks like
+      // a complete, valid identity, and only after backing up what's there.
       const priorVaultDir = fs.readFileSync(markerPath, 'utf8').trim();
-      if (fs.existsSync(priorVaultDir)) {
-        for (const f of ['.credentials.json', '.claude.json']) {
-          const src = path.join(liveDir, f);
-          if (fs.existsSync(src)) fs.copyFileSync(src, path.join(priorVaultDir, f));
+      const priorLiveNorm = path.normalize(liveDir).toLowerCase();
+      if (fs.existsSync(priorVaultDir) && path.normalize(priorVaultDir).toLowerCase() !== priorLiveNorm) {
+        const liveCreds = path.join(liveDir, '.credentials.json');
+        const liveClaudeJson = path.join(liveDir, '.claude.json');
+        if (looksLikeValidCredentials(liveCreds)) {
+          backupVaultFile(priorVaultDir, '.credentials.json');
+          safeCopyFile(liveCreds, path.join(priorVaultDir, '.credentials.json'));
+        }
+        if (looksLikeValidClaudeJson(liveClaudeJson)) {
+          backupVaultFile(priorVaultDir, '.claude.json');
+          safeCopyFile(liveClaudeJson, path.join(priorVaultDir, '.claude.json'));
         }
       }
 
-      for (const f of ['.credentials.json', '.claude.json']) {
-        const src = path.join(pick.vault.dir, f);
-        if (fs.existsSync(src)) fs.copyFileSync(src, path.join(liveDir, f));
-      }
-      fs.writeFileSync(markerPath, pick.vault.dir);
+      const targetCreds = path.join(pick.vault.dir, '.credentials.json');
+      const targetClaudeJson = path.join(pick.vault.dir, '.claude.json');
+      if (looksLikeValidCredentials(targetCreds)) safeCopyFile(targetCreds, path.join(liveDir, '.credentials.json'));
+      if (looksLikeValidClaudeJson(targetClaudeJson)) safeCopyFile(targetClaudeJson, path.join(liveDir, '.claude.json'));
+      atomicWriteFile(markerPath, Buffer.from(pick.vault.dir));
+
+      // Persist the choice as this folder's new default, so the NEXT new chat
+      // picks it up too, instead of resetting back to whatever it was before.
+      fs.writeFileSync(path.join(folder, '.claude-profile'), pick.vault.name + '\n');
 
       vscode.window.showInformationMessage(
-        `This chat now uses ${pick.vault.name}${pick.vault.email ? ' (' + pick.vault.email + ')' : ''} — send your next message to see it take effect. Conversation history so far is visible to that account (same chat).`
+        `This chat now uses ${pick.vault.name}${pick.vault.email ? ' (' + pick.vault.email + ')' : ''} — send your next message to see it take effect. New chats in this folder will also default to it from now on. Conversation history so far is visible to that account (same chat).`
       );
       updateStatusBar();
     } catch (err) {
       vscode.window.showErrorMessage('Switch failed: ' + err.message);
+    } finally {
+      releaseLock(token);
     }
   });
 }

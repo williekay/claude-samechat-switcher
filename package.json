@@ -2,7 +2,7 @@
 	"name": "claude-samechat-switcher",
 	"displayName": "Claude Same-Chat Account Switcher",
 	"description": "Switch which Claude account an already-open chat authenticates as, without starting a new chat.",
-	"version": "0.0.3",
+	"version": "0.0.4",
 	"publisher": "local",
 	"license": "MIT",
 	"author": "William Kwaw Nrenzah",

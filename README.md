@@ -40,12 +40,39 @@ either account's files. To make that safe:
 - **Validation before trusting a write.** Before a file is copied into a
   vault or into a chat's live directory, its contents are checked for the
   shape of a real, complete credentials/`.claude.json` file. Partial or
-  garbled data is never propagated.
+  garbled data is never propagated. If the account you're switching *to*
+  fails this check (no login yet), the whole switch is refused up front —
+  it never half-completes and leaves the chat quietly still running on the
+  old account while claiming to be on the new one.
 - **Backup before overwrite.** Any vault file about to be overwritten is
   snapshotted first, under `~/.claude-profiles/_backups/<name>-<timestamp>/`
   (the 8 most recent per account are kept, older ones pruned automatically).
 - **Atomic writes.** Every write goes to a temp file and is renamed into
   place, so a concurrent reader can never observe a half-written file.
+
+### Multi-root workspaces
+
+If your workspace has more than one root folder, running the switch command
+asks which folder's chat you mean instead of guessing — switching the wrong
+one would swap credentials for a chat you didn't intend to touch. Passive
+things (status bar, status command) use a best guess — whichever root the
+active editor belongs to — since nothing destructive hinges on getting that
+one exactly right.
+
+### Status across windows
+
+If you switch accounts for a folder in one VS Code window, any other window
+that also has that folder open updates its status bar immediately, not just
+on its own next editor/folder-change event.
+
+### Rate-limit detection
+
+There's no structured "you're rate-limited" field anywhere Anthropic exposes
+locally, so this is necessarily a heuristic: the companion native wrapper
+watches the CLI's own output as it streams through for rate-limit phrasing,
+and this extension offers a one-click "switch account" prompt when it sees
+one for the current chat. It's best-effort text matching, not a guarantee —
+treat it as a nudge, not a source of truth.
 
 ## Requirements
 
@@ -76,9 +103,12 @@ Open the Command Palette (`Ctrl+Shift+P`) and run one of:
 | `Claude: Delete Account Profile (Same-Chat Switcher)` | Remove a saved profile (backs up its login files first). |
 | `Claude: Backup All Logins (Same-Chat Switcher)` | Snapshot every profile's credential files under `_backups/`. |
 | `Claude: Open Profiles Folder (Same-Chat Switcher)` | Open `~/.claude-profiles` in File Explorer. |
+| `Claude: Diagnose Same-Chat Switcher` | Run a health check (stale locks, accounts with no login, orphaned sessions, duplicate installs, an out-of-date wrapper build) and print the results to an output channel. |
 
 The status bar (bottom left) also shows the account the current chat is on,
-and clicking it runs the switch command.
+and clicking it runs the switch command. Each account's status line also
+shows its rate-limit tier and how recently it was last rate-limited, if
+ever (see [Rate-limit detection](#rate-limit-detection)).
 
 ## Adding a saved account
 
@@ -88,6 +118,16 @@ and clicking it runs the switch command.
 4. Run **Claude: Switch This Chat's CLI Account** to pick it for a chat.
 
 The profile is stored locally under `~/.claude-profiles/<name>/`.
+
+## The native wrapper
+
+`extension.js` handles switching an account mid-chat. Staging a **new**
+chat's credentials in the first place is done by a small companion native
+process, `claude-wrapper-native.exe`, wired up via VS Code's
+`claudeCode.claudeProcessWrapper` setting. Its source and build instructions
+are in [`native-wrapper/`](native-wrapper/) — it shares this extension's
+locking, validation, backup, and atomic-write rules against the same files,
+so both halves need to change together.
 
 ## Limitations
 

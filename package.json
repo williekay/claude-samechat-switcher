@@ -2,7 +2,7 @@
 	"name": "claude-samechat-switcher",
 	"displayName": "Claude Same-Chat Account Switcher",
 	"description": "Switch which Claude account an already-open chat authenticates as, without starting a new chat.",
-	"version": "0.0.4",
+	"version": "0.0.5",
 	"publisher": "local",
 	"license": "MIT",
 	"author": "William Kwaw Nrenzah",
@@ -45,6 +45,10 @@
 			{
 				"command": "claudeSamechat.openProfilesFolder",
 				"title": "Claude: Open Profiles Folder (Same-Chat Switcher)"
+			},
+			{
+				"command": "claudeSamechat.diagnose",
+				"title": "Claude: Diagnose Same-Chat Switcher"
 			}
 		]
 	}

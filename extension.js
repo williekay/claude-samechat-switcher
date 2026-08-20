@@ -8,6 +8,7 @@ const HOME = os.homedir();
 const ROOT = path.join(HOME, '.claude-profiles');
 const DEFAULT_VAULT = path.join(HOME, '.claude');
 const LOCK_PATH = path.join(ROOT, '_bin', '.identity.lock');
+const RATE_LIMIT_LOG = path.join(ROOT, '_bin', 'rate-limit-events.jsonl');
 
 // Must match ClaudeWrapperNative.Sha1Hex16 exactly: SHA1 of the UTF8 bytes of
 // the lowercased folder path, first 8 bytes, hex-encoded.
@@ -137,6 +138,47 @@ function readEmail(vaultDir) {
   }
 }
 
+function readRateLimitTier(vaultDir) {
+  try {
+    const raw = fs.readFileSync(path.join(vaultDir, '.claude.json'), 'utf8');
+    const m = raw.match(/"userRateLimitTier"\s*:\s*"?([^",}]*)"?/);
+    return m ? m[1] : null;
+  } catch { return null; }
+}
+
+// Best-effort: the wrapper scans the CLI's own output for rate-limit phrases
+// (there's no structured field for this anywhere on disk) and appends a
+// breadcrumb here. Used to warn "this account may be rate-limited" in status
+// and to offer a one-click switch right when it happens.
+function readRateLimitEvents() {
+  try {
+    const raw = fs.readFileSync(RATE_LIMIT_LOG, 'utf8');
+    return raw.split('\n').filter(Boolean).map(line => {
+      try { return JSON.parse(line); } catch { return null; }
+    }).filter(Boolean);
+  } catch { return []; }
+}
+
+function lastRateLimitHit(vaultDir) {
+  let latest = null;
+  for (const ev of readRateLimitEvents()) {
+    if (!ev.vault || path.normalize(ev.vault).toLowerCase() !== path.normalize(vaultDir).toLowerCase()) continue;
+    if (!latest || ev.ts > latest) latest = ev.ts;
+  }
+  return latest;
+}
+
+function humanizeAgo(iso) {
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!isFinite(ms) || ms < 0) return null;
+  const mins = Math.round(ms / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return `${Math.round(hrs / 24)}d ago`;
+}
+
 function listVaults() {
   const vaults = [{ name: 'default', dir: DEFAULT_VAULT, email: readEmail(DEFAULT_VAULT) }];
   let entries = [];
@@ -189,10 +231,33 @@ function addAccount() {
   });
 }
 
+// Best-guess folder for passive/read-only use (status bar, status command):
+// prefers whichever root folder the active editor belongs to, so a
+// multi-root workspace doesn't just always report folder 0.
 function currentFolder() {
   const folders = vscode.workspace.workspaceFolders;
   if (!folders || folders.length === 0) return null;
+  if (folders.length === 1) return folders[0].uri.fsPath;
+  const activeUri = vscode.window.activeTextEditor && vscode.window.activeTextEditor.document.uri;
+  if (activeUri) {
+    const match = vscode.workspace.getWorkspaceFolder(activeUri);
+    if (match) return match.uri.fsPath;
+  }
   return folders[0].uri.fsPath;
+}
+
+// Folder resolution for the actual switch action: never silently guesses
+// among multiple root folders, since switching the wrong one would swap
+// credentials for a chat the user didn't mean to touch. Returns null if
+// there's no workspace open, or undefined if the user cancelled the picker.
+async function resolveFolderForSwitch() {
+  const folders = vscode.workspace.workspaceFolders;
+  if (!folders || folders.length === 0) return null;
+  if (folders.length === 1) return folders[0].uri.fsPath;
+  const picked = await vscode.window.showWorkspaceFolderPick({
+    placeHolder: "Which workspace folder's chat do you want to switch?",
+  });
+  return picked ? picked.uri.fsPath : undefined;
 }
 
 function currentLiveInfo() {
@@ -207,8 +272,9 @@ function currentLiveInfo() {
   return { folder, liveDir, active: true, vaultDir, name: match ? match.name : vaultDir, email: match ? match.email : null };
 }
 
-function switchThisChat() {
-  const folder = currentFolder();
+async function switchThisChat() {
+  const folder = await resolveFolderForSwitch();
+  if (folder === undefined) return; // user cancelled the multi-root folder picker
   if (!folder) {
     vscode.window.showErrorMessage('Open a folder first — this switches the account for the chat tied to the current workspace folder.');
     return;
@@ -216,10 +282,11 @@ function switchThisChat() {
   const liveDir = liveDirFor(folder);
   const markerPath = path.join(liveDir, '.represents-vault');
   if (!fs.existsSync(markerPath)) {
-    vscode.window.showWarningMessage(
+    const choice = await vscode.window.showWarningMessage(
       'No active Claude chat found for this folder yet. Start a chat first, or add a saved account now.',
       'Add account'
-    ).then(choice => { if (choice === 'Add account') addAccount(); });
+    );
+    if (choice === 'Add account') addAccount();
     return;
   }
 
@@ -238,59 +305,71 @@ function switchThisChat() {
     addAccount: true,
   });
 
-  vscode.window.showQuickPick(items, {
+  const pick = await vscode.window.showQuickPick(items, {
     title: 'Switch this chat to which account? (takes effect on your NEXT message, same chat)',
     placeHolder: 'Choose an account',
-  }).then(pick => {
-    if (!pick) return;
-    if (pick.addAccount) {
-      addAccount();
-      return;
-    }
-    const token = acquireLock();
-    if (!token) {
-      vscode.window.showErrorMessage('Switch failed: identity lock busy (another chat is switching right now). Try again in a moment.');
-      return;
-    }
-    try {
-      // Sync back whatever this chat's live copy currently holds into the
-      // vault it currently represents -- but only if it actually looks like
-      // a complete, valid identity, and only after backing up what's there.
-      const priorVaultDir = fs.readFileSync(markerPath, 'utf8').trim();
-      const priorLiveNorm = path.normalize(liveDir).toLowerCase();
-      if (fs.existsSync(priorVaultDir) && path.normalize(priorVaultDir).toLowerCase() !== priorLiveNorm) {
-        const liveCreds = path.join(liveDir, '.credentials.json');
-        const liveClaudeJson = path.join(liveDir, '.claude.json');
-        if (looksLikeValidCredentials(liveCreds)) {
-          backupVaultFile(priorVaultDir, '.credentials.json');
-          safeCopyFile(liveCreds, path.join(priorVaultDir, '.credentials.json'));
-        }
-        if (looksLikeValidClaudeJson(liveClaudeJson)) {
-          backupVaultFile(priorVaultDir, '.claude.json');
-          safeCopyFile(liveClaudeJson, path.join(priorVaultDir, '.claude.json'));
-        }
-      }
-
-      const targetCreds = path.join(pick.vault.dir, '.credentials.json');
-      const targetClaudeJson = path.join(pick.vault.dir, '.claude.json');
-      if (looksLikeValidCredentials(targetCreds)) safeCopyFile(targetCreds, path.join(liveDir, '.credentials.json'));
-      if (looksLikeValidClaudeJson(targetClaudeJson)) safeCopyFile(targetClaudeJson, path.join(liveDir, '.claude.json'));
-      atomicWriteFile(markerPath, Buffer.from(pick.vault.dir));
-
-      // Persist the choice as this folder's new default, so the NEXT new chat
-      // picks it up too, instead of resetting back to whatever it was before.
-      fs.writeFileSync(path.join(folder, '.claude-profile'), pick.vault.name + '\n');
-
-      vscode.window.showInformationMessage(
-        `This chat now uses ${pick.vault.name}${pick.vault.email ? ' (' + pick.vault.email + ')' : ''} — send your next message to see it take effect. New chats in this folder will also default to it from now on. Conversation history so far is visible to that account (same chat).`
-      );
-      updateStatusBar();
-    } catch (err) {
-      vscode.window.showErrorMessage('Switch failed: ' + err.message);
-    } finally {
-      releaseLock(token);
-    }
   });
+  if (!pick) return;
+  if (pick.addAccount) {
+    addAccount();
+    return;
+  }
+
+  // Validate the target BEFORE taking the lock or touching anything. If this
+  // vault has no valid login, completing the "switch" anyway would leave the
+  // chat's actual live credentials untouched while the marker (and this
+  // window's status bar) claimed it was now on the new account -- silently
+  // misleading about which account is really answering.
+  const targetCreds = path.join(pick.vault.dir, '.credentials.json');
+  const targetClaudeJson = path.join(pick.vault.dir, '.claude.json');
+  if (!looksLikeValidCredentials(targetCreds) || !looksLikeValidClaudeJson(targetClaudeJson)) {
+    vscode.window.showErrorMessage(
+      `Can't switch to ${pick.vault.name}: it has no valid login yet. Run "Claude: Add Account to Same-Chat Switcher" (or sign in to that profile) first — this chat stays on its current account.`
+    );
+    return;
+  }
+
+  const token = acquireLock();
+  if (!token) {
+    vscode.window.showErrorMessage('Switch failed: identity lock busy (another chat is switching right now). Try again in a moment.');
+    return;
+  }
+  try {
+    // Sync back whatever this chat's live copy currently holds into the
+    // vault it currently represents -- but only if it actually looks like
+    // a complete, valid identity, and only after backing up what's there.
+    const priorVaultDir = fs.readFileSync(markerPath, 'utf8').trim();
+    const priorLiveNorm = path.normalize(liveDir).toLowerCase();
+    if (fs.existsSync(priorVaultDir) && path.normalize(priorVaultDir).toLowerCase() !== priorLiveNorm) {
+      const liveCreds = path.join(liveDir, '.credentials.json');
+      const liveClaudeJson = path.join(liveDir, '.claude.json');
+      if (looksLikeValidCredentials(liveCreds)) {
+        backupVaultFile(priorVaultDir, '.credentials.json');
+        safeCopyFile(liveCreds, path.join(priorVaultDir, '.credentials.json'));
+      }
+      if (looksLikeValidClaudeJson(liveClaudeJson)) {
+        backupVaultFile(priorVaultDir, '.claude.json');
+        safeCopyFile(liveClaudeJson, path.join(priorVaultDir, '.claude.json'));
+      }
+    }
+
+    safeCopyFile(targetCreds, path.join(liveDir, '.credentials.json'));
+    safeCopyFile(targetClaudeJson, path.join(liveDir, '.claude.json'));
+    atomicWriteFile(markerPath, Buffer.from(pick.vault.dir));
+
+    // Persist the choice as this folder's new default, so the NEXT new chat
+    // picks it up too, instead of resetting back to whatever it was before.
+    fs.writeFileSync(path.join(folder, '.claude-profile'), pick.vault.name + '\n');
+
+    vscode.window.showInformationMessage(
+      `This chat now uses ${pick.vault.name}${pick.vault.email ? ' (' + pick.vault.email + ')' : ''} — send your next message to see it take effect. New chats in this folder will also default to it from now on. Conversation history so far is visible to that account (same chat).`
+    );
+    updateStatusBar();
+  } catch (err) {
+    vscode.window.showErrorMessage('Switch failed: ' + err.message);
+  } finally {
+    releaseLock(token);
+  }
 }
 
 function hasLogin(vaultDir) {
@@ -303,7 +382,14 @@ function showStatus() {
   const activeDir = info && info.active ? path.normalize(info.vaultDir).toLowerCase() : null;
   const lines = vaults.map(v => {
     const marker = activeDir && path.normalize(v.dir).toLowerCase() === activeDir ? '➤ ' : '   ';
-    return `${marker}${v.name}${v.email ? ' (' + v.email + ')' : ''} — ${hasLogin(v.dir) ? 'logged in' : 'no login'}`;
+    const tier = readRateLimitTier(v.dir);
+    const hitAgo = hasLogin(v.dir) ? humanizeAgo(lastRateLimitHit(v.dir)) : null;
+    const extras = [
+      hasLogin(v.dir) ? 'logged in' : 'no login',
+      tier ? `tier: ${tier}` : null,
+      hitAgo ? `rate-limited ${hitAgo}` : null,
+    ].filter(Boolean).join(', ');
+    return `${marker}${v.name}${v.email ? ' (' + v.email + ')' : ''} — ${extras}`;
   });
   const header = !info
     ? 'No folder open.'
@@ -371,9 +457,88 @@ function openProfilesFolder() {
   vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(ROOT));
 }
 
+// Runs the same class of checks this project's incidents kept turning up by
+// hand -- stale locks, accounts with no login, orphaned live sessions,
+// duplicate installs, a wrapper binary older than its own source -- as one
+// on-demand report instead of a fresh debugging session each time.
+function diagnose() {
+  const lines = [];
+  const ok = s => lines.push('✓ ' + s);
+  const warn = s => lines.push('⚠ ' + s);
+
+  try {
+    const st = fs.statSync(LOCK_PATH);
+    const ageSec = Math.round((Date.now() - st.mtimeMs) / 1000);
+    if (ageSec > 20) warn(`Identity lock file is ${ageSec}s old (stale-timeout is 20s) — likely left behind by a crashed process; it will self-clear on the next switch.`);
+    else warn(`Identity lock is currently held (created ${ageSec}s ago) — a switch may be in progress right now.`);
+  } catch { ok('No stale identity lock.'); }
+
+  const vaults = listVaults();
+  const noLogin = vaults.filter(v => !hasLogin(v.dir));
+  if (noLogin.length) warn(`${noLogin.length} account(s) with no login yet: ${noLogin.map(v => v.name).join(', ')}.`);
+  else ok(`All ${vaults.length} account(s) have a login.`);
+
+  let orphans = 0, liveCount = 0;
+  try {
+    const liveRoot = path.join(ROOT, '_live');
+    for (const key of fs.readdirSync(liveRoot)) {
+      const markerPath = path.join(liveRoot, key, '.represents-vault');
+      if (!fs.existsSync(markerPath)) continue;
+      liveCount++;
+      const vaultDir = fs.readFileSync(markerPath, 'utf8').trim();
+      if (!fs.existsSync(vaultDir)) orphans++;
+    }
+  } catch { /* no live dirs yet */ }
+  if (orphans) warn(`${orphans} of ${liveCount} live chat session(s) point at a vault that no longer exists (its profile was probably deleted).`);
+  else ok(`${liveCount} live chat session(s), none orphaned.`);
+
+  try {
+    const count = fs.readdirSync(backupsRoot()).length;
+    ok(`${count} backup snapshot(s) under _backups/ (auto-pruned to 8 most recent per account).`);
+  } catch { /* none yet */ }
+
+  try {
+    const extRoot = path.join(HOME, '.vscode', 'extensions');
+    const dupes = fs.readdirSync(extRoot).filter(d => d.startsWith('local.claude-samechat-switcher-'));
+    if (dupes.length > 1) warn(`${dupes.length} copies of this extension are installed side-by-side (${dupes.join(', ')}) — only one is actually active; the others are stale leftovers that can hide which code is really running.`);
+    else ok('Only one copy of this extension is installed.');
+  } catch { /* non-standard extensions location */ }
+
+  try {
+    const binDir = path.join(ROOT, '_bin');
+    const stray = fs.readdirSync(binDir).filter(f => /wrapper.*(BROKEN|\.bak|\.old)/i.test(f));
+    if (stray.length) warn(`Stray wrapper build artifact(s) in _bin/: ${stray.join(', ')}.`);
+    else ok('No stray wrapper build artifacts.');
+
+    const csPath = path.join(binDir, 'claude-wrapper-native.cs');
+    const exePath = path.join(binDir, 'claude-wrapper-native-locked.exe');
+    if (fs.existsSync(csPath) && fs.existsSync(exePath)) {
+      if (fs.statSync(csPath).mtimeMs > fs.statSync(exePath).mtimeMs) {
+        warn('claude-wrapper-native.cs has been edited more recently than the compiled claude-wrapper-native-locked.exe — rebuild it, or the running wrapper is out of date with its own source.');
+      } else {
+        ok('Wrapper exe is up to date with its source.');
+      }
+    }
+  } catch { /* _bin not found */ }
+
+  const channel = getOutputChannel();
+  channel.clear();
+  channel.appendLine('Claude Same-Chat Switcher — diagnostics');
+  channel.appendLine('');
+  for (const l of lines) channel.appendLine(l);
+  channel.show(true);
+}
+
+let outputChannel;
+function getOutputChannel() {
+  if (!outputChannel) outputChannel = vscode.window.createOutputChannel('Claude Same-Chat Switcher');
+  return outputChannel;
+}
+
 let statusBarItem;
 function updateStatusBar() {
   if (!statusBarItem) return;
+  watchLiveRoot();
   const info = currentLiveInfo();
   if (!info || !info.active) {
     statusBarItem.text = '$(arrow-swap) Claude chat: n/a';
@@ -383,6 +548,84 @@ function updateStatusBar() {
   statusBarItem.show();
 }
 
+let liveWatcher;
+let statusRefreshTimer;
+function scheduleStatusRefresh() {
+  if (statusRefreshTimer) return;
+  statusRefreshTimer = setTimeout(() => {
+    statusRefreshTimer = undefined;
+    updateStatusBar();
+  }, 150);
+}
+
+// Keeps the status bar correct even when a DIFFERENT VS Code window switches
+// the account for a folder this window also has open. Without this, only
+// this window's own folder/editor-change events ever trigger a refresh, so a
+// switch made elsewhere could sit stale here indefinitely. Self-heals: if
+// _live/ doesn't exist yet (no chat started anywhere), it just retries next
+// time the status bar refreshes for any other reason.
+function watchLiveRoot() {
+  if (liveWatcher) return;
+  try {
+    const liveRoot = path.join(ROOT, '_live');
+    if (!fs.existsSync(liveRoot)) return;
+    liveWatcher = fs.watch(liveRoot, { recursive: true }, () => scheduleStatusRefresh());
+    liveWatcher.on('error', () => {
+      try { liveWatcher.close(); } catch { /* ignore */ }
+      liveWatcher = undefined;
+    });
+  } catch { /* recursive watch unsupported here; passive refresh triggers still work */ }
+}
+
+let binWatcher;
+let rateLimitOffset = null;
+
+function checkRateLimitEvents() {
+  try {
+    const st = fs.statSync(RATE_LIMIT_LOG);
+    if (rateLimitOffset === null) { rateLimitOffset = st.size; return; } // don't replay history from before this window started watching
+    if (st.size <= rateLimitOffset) { rateLimitOffset = st.size; return; }
+    const fd = fs.openSync(RATE_LIMIT_LOG, 'r');
+    const len = st.size - rateLimitOffset;
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, rateLimitOffset);
+    fs.closeSync(fd);
+    rateLimitOffset = st.size;
+
+    const folder = currentFolder();
+    if (!folder) return;
+    const myKey = folderKey(folder);
+    for (const line of buf.toString('utf8').split('\n')) {
+      if (!line.trim()) continue;
+      let ev;
+      try { ev = JSON.parse(line); } catch { continue; }
+      if (ev.folderKey === myKey) onRateLimitDetected();
+    }
+  } catch { /* log doesn't exist yet -- nothing detected so far */ }
+}
+
+function onRateLimitDetected() {
+  vscode.window.showWarningMessage(
+    "Claude's output in this chat looked like a usage/rate limit message. Switch to another account?",
+    'Switch account', 'Dismiss'
+  ).then(choice => { if (choice === 'Switch account') switchThisChat(); });
+}
+
+function watchBinDir() {
+  if (binWatcher) return;
+  try {
+    const binDir = path.join(ROOT, '_bin');
+    if (!fs.existsSync(binDir)) return;
+    binWatcher = fs.watch(binDir, (eventType, filename) => {
+      if (filename === 'rate-limit-events.jsonl') checkRateLimitEvents();
+    });
+    binWatcher.on('error', () => {
+      try { binWatcher.close(); } catch { /* ignore */ }
+      binWatcher = undefined;
+    });
+  } catch { /* watch unsupported; rate-limit prompts just won't fire live */ }
+}
+
 function activate(context) {
   context.subscriptions.push(vscode.commands.registerCommand('claudeSamechat.switchThisChat', switchThisChat));
   context.subscriptions.push(vscode.commands.registerCommand('claudeSamechat.showStatus', showStatus));
@@ -390,15 +633,18 @@ function activate(context) {
   context.subscriptions.push(vscode.commands.registerCommand('claudeSamechat.deleteProfile', deleteProfile));
   context.subscriptions.push(vscode.commands.registerCommand('claudeSamechat.backupLogins', backupLogins));
   context.subscriptions.push(vscode.commands.registerCommand('claudeSamechat.openProfilesFolder', openProfilesFolder));
+  context.subscriptions.push(vscode.commands.registerCommand('claudeSamechat.diagnose', diagnose));
 
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
   statusBarItem.command = 'claudeSamechat.switchThisChat';
   statusBarItem.tooltip = 'Switch which account THIS chat authenticates as (same window, no new chat)';
   context.subscriptions.push(statusBarItem);
   updateStatusBar();
+  watchBinDir();
 
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(updateStatusBar));
   context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(updateStatusBar));
+  context.subscriptions.push({ dispose: () => { if (liveWatcher) liveWatcher.close(); if (binWatcher) binWatcher.close(); } });
 }
 
 function deactivate() {}
